@@ -1,0 +1,7 @@
+set ngbehavior=hsa     ; CRITICAL for gf180/sky130 PDK parsing
+set skywaterpdk        ; optional, used for sky130 load times
+set ng_nomodcheck      ; don't check the model parameters
+set num_threads=8      ; CPU processor cores available
+option noinit          ; don't print operating point data
+option klu             ; select KLU as matrix solver
+set scale=1u

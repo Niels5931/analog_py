@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""
+Generate gm/ID lookup tables for sky130A/gf180mcuA devices.
+
+Usage:
+    python generate_lookup_tables.py --device sky130_fd_pr__nfet_01v8_lvt
+    python generate_lookup_tables.py --device sky130_fd_pr__pfet_01v8_lvt --length-min 0.35 --length-max 10 --length-incr 0.25
+    python generate_lookup_tables.py --device nfet_03v3 --pdk gf180
+"""
+
+import argparse
+import os
+import pickle
+import sys
+
+import numpy as np
+
+from generate_lookup import LookupGenerator, get_pdk_config
+
+
+def parse_arguments():
+    parser = argparse.ArgumentParser(
+        description="Generate gm/ID lookup tables for sky130A/gf180mcuA devices"
+    )
+    parser.add_argument(
+        "--pdk",
+        type=str,
+        choices=["sky130", "gf180"],
+        default="sky130",
+        help="PDK to use (default: sky130)",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default=None,
+        help="Device model name (default: auto-selected based on PDK)",
+    )
+    parser.add_argument(
+        "--corner",
+        type=str,
+        default="tt",
+        help="Process corner (default: tt)",
+    )
+    parser.add_argument(
+        "--length-min",
+        type=float,
+        default=None,
+        help="Minimum length in um (default: PDK-specific)",
+    )
+    parser.add_argument(
+        "--length-max",
+        type=float,
+        default=5.0,
+        help="Maximum length in um (default: 5.0)",
+    )
+    parser.add_argument(
+        "--length-incr",
+        type=float,
+        default=0.25,
+        help="Length increment in um (default: 0.25)",
+    )
+    parser.add_argument(
+        "--vsb-min",
+        type=float,
+        default=0.0,
+        help="Minimum VSB in V (default: 0.0)",
+    )
+    parser.add_argument(
+        "--vsb-max",
+        type=float,
+        default=None,
+        help="Maximum VSB in V (default: PDK-specific)",
+    )
+    parser.add_argument(
+        "--vsb-num-points",
+        type=int,
+        default=2,
+        help="Number of VSB points (default: 2)",
+    )
+    parser.add_argument(
+        "--width",
+        type=float,
+        default=10.0,
+        help="Device width in um (default: 10.0)",
+    )
+    parser.add_argument(
+        "--vds",
+        type=float,
+        default=None,
+        help="VDS/VSD nominal voltage in V (default: PDK-specific)",
+    )
+    parser.add_argument(
+        "--vgs-start",
+        type=float,
+        default=None,
+        help="VGS start voltage in V (default: 0)",
+    )
+    parser.add_argument(
+        "--vgs-stop",
+        type=float,
+        default=None,
+        help="VGS stop voltage in V (default: PDK-specific)",
+    )
+    parser.add_argument(
+        "--vgs-step",
+        type=float,
+        default=0.05,
+        help="VGS step size in V (default: 0.05)",
+    )
+    parser.add_argument(
+        "--temp",
+        type=float,
+        default=27.0,
+        help="Temperature in C (default: 27.0)",
+    )
+    parser.add_argument(
+        "--output",
+        type=str,
+        default=None,
+        help="Output filename (default: auto-generated from device name)",
+    )
+    parser.add_argument(
+        "--ngspice",
+        type=str,
+        default="ngspice",
+        help="Path to ngspice binary (default: ngspice)",
+    )
+
+    return parser.parse_args()
+
+
+def infer_device_type(device_model):
+    """Infer nfet/pfet from device model name."""
+    if "nfet" in device_model.lower():
+        return "nfet"
+    elif "pfet" in device_model.lower():
+        return "pfet"
+    else:
+        raise ValueError(f"Cannot infer device type from model name: {device_model}")
+
+
+def main():
+    args = parse_arguments()
+
+    # Get PDK configuration
+    pdk_config = get_pdk_config(args.pdk)
+
+    # Determine device
+    if args.device is None:
+        # Use default device from PDK config
+        device = pdk_config["devices"]["nfet3"]
+    else:
+        device = args.device
+
+    # Infer device type
+    device_type = infer_device_type(device)
+    is_nfet = device_type == "nfet"
+
+    # Get default voltage ranges from PDK config
+    v_ranges = pdk_config["voltage_ranges"]
+    v_range = v_ranges["nfet"] if is_nfet else v_ranges["pfet"]
+
+    # Build L values array
+    length_min = args.length_min if args.length_min is not None else 0.35
+    l_values = np.arange(length_min, args.length_max + 0.001, args.length_incr)
+    if len(l_values) == 0:
+        print(f"Error: No length values in range [{length_min}, {args.length_max}] with incr {args.length_incr}")
+        sys.exit(1)
+
+    # Build VSB values array
+    vsb_max = args.vsb_max if args.vsb_max is not None else v_range["vds_nominal"]
+    vsb_values = np.linspace(args.vsb_min, vsb_max, args.vsb_num_points)
+
+    # Determine VDS nominal
+    if args.vds is not None:
+        vds_nominal = args.vds
+    else:
+        vds_nominal = v_range["vds_nominal"]
+
+    # Determine VGS range
+    if args.vgs_start is not None:
+        vgs_start = args.vgs_start
+    else:
+        vgs_start = v_range["vgs_start"]
+
+    if args.vgs_stop is not None:
+        vgs_stop = args.vgs_stop
+    else:
+        vgs_stop = v_range["vgs_stop"]
+
+    vgs_step = args.vgs_step if is_nfet else -abs(args.vgs_step)
+
+    # Setup paths
+    if "PDK_ROOT" not in os.environ:
+        print("Error: PDK_ROOT environment variable is not set")
+        sys.exit(1)
+    pdk_path = os.path.join(os.environ["PDK_ROOT"], pdk_config["dir_name"])
+    ngspice_lib = os.path.join(pdk_path, pdk_config["lib_file"])
+    output_dir = os.path.dirname(os.path.abspath(__file__))
+
+    # Device map (single device)
+    device_map = {device_type: device}
+
+    # Determine output filename
+    if args.output:
+        output_filename = args.output
+    else:
+        # Extract short name from device model
+        short_name = device
+        output_filename = f"{args.pdk}_{short_name}_lookup.pkl"
+
+    print("=" * 60)
+    print(f"{args.pdk.upper()} gm/ID Lookup Table Generator")
+    print(f"Device:  {device}")
+    print(f"Type:    {device_type}")
+    print(f"Corner:  {args.corner}")
+    print(f"L range: {length_min:.2f} - {args.length_max:.2f} um ({len(l_values)} points)")
+    print(f"VSB:     {args.vsb_min:.1f} - {vsb_max:.1f} V ({len(vsb_values)} points)")
+    print(f"VDS:     {vds_nominal:.1f} V")
+    print(f"VGS:     {vgs_start:.1f} to {vgs_stop:.1f} V (step {abs(vgs_step):.2f} V)")
+    print(f"Width:   {args.width:.1f} um")
+    print(f"Temp:    {args.temp:.1f} C")
+    print(f"Output:  {output_filename}")
+    print("=" * 60)
+
+    # Create generator
+    if is_nfet:
+        gen = LookupGenerator(
+            pdk_name=args.pdk,
+            pdk_path=pdk_path,
+            ngspice_lib=ngspice_lib,
+            ngspice_bin=args.ngspice,
+            device_map=device_map,
+            l_values=l_values,
+            w_fixed=args.width,
+            vds_nominal_nfet=vds_nominal,
+            vds_nominal_pfet=-v_ranges["pfet"]["vds_nominal"],
+            vgs_start_nfet=vgs_start,
+            vgs_stop_nfet=vgs_stop,
+            vgs_step_nfet=vgs_step,
+            vgs_start_pfet=v_ranges["pfet"]["vgs_start"],
+            vgs_stop_pfet=v_ranges["pfet"]["vgs_stop"],
+            vgs_step_pfet=v_ranges["pfet"]["vgs_step"],
+            vsb_values=vsb_values,
+            temp_c=args.temp,
+            corner=args.corner,
+            output_dir=output_dir,
+        )
+    else:
+        gen = LookupGenerator(
+            pdk_name=args.pdk,
+            pdk_path=pdk_path,
+            ngspice_lib=ngspice_lib,
+            ngspice_bin=args.ngspice,
+            device_map=device_map,
+            l_values=l_values,
+            w_fixed=args.width,
+            vds_nominal_nfet=v_ranges["nfet"]["vds_nominal"],
+            vds_nominal_pfet=vds_nominal,
+            vgs_start_nfet=v_ranges["nfet"]["vgs_start"],
+            vgs_stop_nfet=v_ranges["nfet"]["vgs_stop"],
+            vgs_step_nfet=v_ranges["nfet"]["vgs_step"],
+            vgs_start_pfet=vgs_start,
+            vgs_stop_pfet=vgs_stop,
+            vgs_step_pfet=vgs_step,
+            vsb_values=vsb_values,
+            temp_c=args.temp,
+            corner=args.corner,
+            output_dir=output_dir,
+        )
+
+    # Run simulation
+    print(f"\nSimulating {device}...")
+    data = gen.run_full_sweep(
+        device_type=device_type,
+        device_model=device,
+    )
+
+    # Save with custom filename using pickle
+    full_path = os.path.join(output_dir, output_filename)
+    with open(full_path, "wb") as f:
+        pickle.dump(data, f)
+    print(f"  Saved {full_path}")
+
+    # Print summary
+    print(f"\nSimulation complete!")
+    print(f"  Output: {full_path}")
+    print(f"  L values: {len(l_values)} ({l_values[0]:.2f} to {l_values[-1]:.2f} um)")
+    print(f"  VSB values: {len(vsb_values)} ({vsb_values[0]:.1f} to {vsb_values[-1]:.1f} V)")
+    print(f"  VGS points: {len(data['VGS'])}")
+
+
+if __name__ == "__main__":
+    main()
