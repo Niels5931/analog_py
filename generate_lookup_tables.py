@@ -15,7 +15,7 @@ import sys
 
 import numpy as np
 
-from generate_lookup import LookupGenerator, get_pdk_config
+from generate_lookup import LookupGenerator, VacaskLookupGenerator, get_pdk_config
 
 
 def parse_arguments():
@@ -25,7 +25,7 @@ def parse_arguments():
     parser.add_argument(
         "--pdk",
         type=str,
-        choices=["sky130", "gf180"],
+        choices=["sky130", "gf180", "ptm180", "ihp"],
         default="sky130",
         help="PDK to use (default: sky130)",
     )
@@ -125,15 +125,32 @@ def parse_arguments():
         default="ngspice",
         help="Path to ngspice binary (default: ngspice)",
     )
+    parser.add_argument(
+        "--simulator",
+        choices=["ngspice", "vacask"],
+        default=None,
+        help="Override simulator backend (default: per-PDK)",
+    )
+    parser.add_argument(
+        "--vacask-bin",
+        default="vacask",
+        help="Path to vacask binary (default: vacask)",
+    )
+    parser.add_argument(
+        "--vacask-pythonpath",
+        default=None,
+        help="PYTHONPATH addition to find vacask's rawfile.py",
+    )
 
     return parser.parse_args()
 
 
 def infer_device_type(device_model):
     """Infer nfet/pfet from device model name."""
-    if "nfet" in device_model.lower():
+    name = device_model.lower()
+    if "nfet" in name or "nmos" in name:
         return "nfet"
-    elif "pfet" in device_model.lower():
+    elif "pfet" in name or "pmos" in name:
         return "pfet"
     else:
         raise ValueError(f"Cannot infer device type from model name: {device_model}")
@@ -191,15 +208,21 @@ def main():
     vgs_step = args.vgs_step if is_nfet else -abs(args.vgs_step)
 
     # Setup paths
-    if "PDK_ROOT" not in os.environ:
+    simulator = args.simulator or pdk_config.get("simulator", "ngspice")
+    needs_pdk_root = simulator != "vacask" or pdk_config.get("dir_name", ".") != "."
+    if "PDK_ROOT" not in os.environ and needs_pdk_root:
         print("Error: PDK_ROOT environment variable is not set")
         sys.exit(1)
-    pdk_path = os.path.join(os.environ["PDK_ROOT"], pdk_config["dir_name"])
-    ngspice_lib = os.path.join(pdk_path, pdk_config["lib_file"])
+    if simulator == "vacask" and pdk_config.get("dir_name", ".") == ".":
+        pdk_path = ""  # ptm180: paths resolved from repo root
+    else:
+        pdk_path = os.path.join(os.environ["PDK_ROOT"], pdk_config["dir_name"])
+    ngspice_lib = os.path.join(pdk_path, pdk_config["lib_file"]) if pdk_path else pdk_config["lib_file"]
     output_dir = os.path.dirname(os.path.abspath(__file__))
 
-    # Device map (single device)
-    device_map = {device_type: device}
+    # Device map (single device). Keys must match what build_nfet_netlist /
+    # build_pfet_netlist look up ("nfet3" / "pfet3").
+    device_map = {device_type + "3": device}
 
     # Determine output filename
     if args.output:
@@ -224,50 +247,42 @@ def main():
     print("=" * 60)
 
     # Create generator
-    if is_nfet:
-        gen = LookupGenerator(
-            pdk_name=args.pdk,
-            pdk_path=pdk_path,
-            ngspice_lib=ngspice_lib,
-            ngspice_bin=args.ngspice,
-            device_map=device_map,
-            l_values=l_values,
-            w_fixed=args.width,
-            vds_nominal_nfet=vds_nominal,
-            vds_nominal_pfet=-v_ranges["pfet"]["vds_nominal"],
-            vgs_start_nfet=vgs_start,
-            vgs_stop_nfet=vgs_stop,
-            vgs_step_nfet=vgs_step,
-            vgs_start_pfet=v_ranges["pfet"]["vgs_start"],
-            vgs_stop_pfet=v_ranges["pfet"]["vgs_stop"],
-            vgs_step_pfet=v_ranges["pfet"]["vgs_step"],
-            vsb_values=vsb_values,
-            temp_c=args.temp,
-            corner=args.corner,
-            output_dir=output_dir,
+    gen_kwargs = dict(
+        pdk_name=args.pdk,
+        pdk_path=pdk_path,
+        ngspice_lib=ngspice_lib,
+        ngspice_bin=args.ngspice,
+        device_map=device_map,
+        l_values=l_values,
+        w_fixed=args.width,
+        vds_nominal_nfet=vds_nominal,
+        vgs_start_nfet=vgs_start,
+        vgs_stop_nfet=vgs_stop,
+        vgs_step_nfet=vgs_step,
+        vsb_values=vsb_values,
+        temp_c=args.temp,
+        corner=args.corner,
+        output_dir=output_dir,
+        vds_nominal_pfet=-v_ranges["pfet"]["vds_nominal"],
+        vgs_start_pfet=v_ranges["pfet"]["vgs_start"],
+        vgs_stop_pfet=v_ranges["pfet"]["vgs_stop"],
+        vgs_step_pfet=v_ranges["pfet"]["vgs_step"],
+    )
+    if simulator == "vacask":
+        # build_pfet_netlist receives vsd as a positive magnitude via
+        # `vsd=abs(vds_nominal)` inside VacaskLookupGenerator.run_vgs_sweep,
+        # so no per-device sign twiddling is needed here. The pkl's stored
+        # VDS field stays positive for both NFET and PFET (line 266 wraps
+        # the PDK's negative PFET vds_nominal through `-`), matching the
+        # ngspice backend's convention so downstream tooling doesn't need
+        # a vacask-specific branch.
+        gen = VacaskLookupGenerator(
+            vacask_bin=args.vacask_bin,
+            vacask_pythonpath=args.vacask_pythonpath,
+            **gen_kwargs,
         )
     else:
-        gen = LookupGenerator(
-            pdk_name=args.pdk,
-            pdk_path=pdk_path,
-            ngspice_lib=ngspice_lib,
-            ngspice_bin=args.ngspice,
-            device_map=device_map,
-            l_values=l_values,
-            w_fixed=args.width,
-            vds_nominal_nfet=v_ranges["nfet"]["vds_nominal"],
-            vds_nominal_pfet=vds_nominal,
-            vgs_start_nfet=v_ranges["nfet"]["vgs_start"],
-            vgs_stop_nfet=v_ranges["nfet"]["vgs_stop"],
-            vgs_step_nfet=v_ranges["nfet"]["vgs_step"],
-            vgs_start_pfet=vgs_start,
-            vgs_stop_pfet=vgs_stop,
-            vgs_step_pfet=vgs_step,
-            vsb_values=vsb_values,
-            temp_c=args.temp,
-            corner=args.corner,
-            output_dir=output_dir,
-        )
+        gen = LookupGenerator(**gen_kwargs)
 
     # Run simulation
     print(f"\nSimulating {device}...")
