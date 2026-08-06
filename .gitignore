@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+
+# Build / generated layout artifacts
+build/
+*.gds
+*.oas
+*.manifest.json
+*.placement.json
+*.rpt
+
+# Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store
