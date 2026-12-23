@@ -11,11 +11,12 @@ Usage:
 import argparse
 import os
 import pickle
+import re
 import sys
 
 import numpy as np
 
-from generate_lookup import LookupGenerator, get_pdk_config
+from generate_lookup import LookupGenerator, get_pdk_config, resolve_device
 
 
 def parse_arguments():
@@ -33,7 +34,8 @@ def parse_arguments():
         "--device",
         type=str,
         default=None,
-        help="Device model name (default: auto-selected based on PDK)",
+        help="Device name: shorthand (nfet/nfet3/pfet/pfet3) or full model name "
+        "(default: PDK's default nfet)",
     )
     parser.add_argument(
         "--corner",
@@ -129,16 +131,6 @@ def parse_arguments():
     return parser.parse_args()
 
 
-def infer_device_type(device_model):
-    """Infer nfet/pfet from device model name."""
-    if "nfet" in device_model.lower():
-        return "nfet"
-    elif "pfet" in device_model.lower():
-        return "pfet"
-    else:
-        raise ValueError(f"Cannot infer device type from model name: {device_model}")
-
-
 def main():
     args = parse_arguments()
 
@@ -148,12 +140,9 @@ def main():
     # Determine device
     if args.device is None:
         # Use default device from PDK config
-        device = pdk_config["devices"]["nfet3"]
+        device, device_type = resolve_device("nfet3", args.pdk)
     else:
-        device = args.device
-
-    # Infer device type
-    device_type = infer_device_type(device)
+        device, device_type = resolve_device(args.device, args.pdk)
     is_nfet = device_type == "nfet"
 
     # Get default voltage ranges from PDK config
@@ -168,8 +157,17 @@ def main():
         sys.exit(1)
 
     # Build VSB values array
-    vsb_max = args.vsb_max if args.vsb_max is not None else v_range["vds_nominal"]
-    vsb_values = np.linspace(args.vsb_min, vsb_max, args.vsb_num_points)
+    # NOTE: abs() - for pfet vds_nominal is negative, but a positive VSB
+    # (source above the grounded body) is what reverse-biases the junction.
+    if args.vsb_num_points < 1:
+        print("Error: --vsb-num-points must be at least 1")
+        sys.exit(1)
+    vsb_max = args.vsb_max if args.vsb_max is not None else abs(v_range["vds_nominal"])
+    if args.vsb_min == vsb_max:
+        # Flat range: a single VSB point, not N duplicates of the same bias
+        vsb_values = np.array([args.vsb_min])
+    else:
+        vsb_values = np.linspace(args.vsb_min, vsb_max, args.vsb_num_points)
 
     # Determine VDS nominal
     if args.vds is not None:
@@ -205,8 +203,9 @@ def main():
     if args.output:
         output_filename = args.output
     else:
-        # Extract short name from device model
-        short_name = device
+        # Extract short name from device model (strip the PDK's model-name
+        # prefix so we don't get sky130_sky130_fd_pr__pfet_01v8)
+        short_name = re.sub(rf"^{args.pdk}_fd_(?:pr__)?", "", device)
         output_filename = f"{args.pdk}_{short_name}_lookup.pkl"
 
     print("=" * 60)
