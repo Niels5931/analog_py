@@ -1,0 +1,11 @@
+[project]
+name = "analog-py"
+version = "0.1.0"
+description = "gm/ID lookup table generation and inspection for sky130/gf180 PDKs"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "matplotlib>=3.9",
+    "jupyterlab>=4.2",
+    "ipympl>=0.9",
+]
