@@ -3,9 +3,13 @@
 Generate gm/ID lookup tables for sky130A/gf180mcuA devices.
 
 Usage:
-    python generate_lookup_tables.py --device sky130_fd_pr__nfet_01v8_lvt
-    python generate_lookup_tables.py --device sky130_fd_pr__pfet_01v8_lvt --length-min 0.35 --length-max 10 --length-incr 0.25
+    python generate_lookup_tables.py --device nfet3_lvt
+    python generate_lookup_tables.py --device pfet3_lvt --length-min 0.35 --length-max 10 --length-incr 0.25
     python generate_lookup_tables.py --device nfet_03v3 --pdk gf180
+
+Device names: shorthand (nfet/nfet3/pfet/pfet3), flavor shorthand (nfet_lvt,
+pfet3_hvt, ...), xschem symbol names (nfet3_01v8_lvt), or the full PDK model
+name (sky130_fd_pr__nfet_01v8_lvt). See generate_lookup.resolve_device.
 """
 
 import argparse
@@ -34,8 +38,8 @@ def parse_arguments():
         "--device",
         type=str,
         default=None,
-        help="Device name: shorthand (nfet/nfet3/pfet/pfet3) or full model name "
-        "(default: PDK's default nfet)",
+        help="Device name: shorthand (nfet/nfet3/pfet/pfet3), flavor shorthand (nfet_lvt, "
+        "pfet3_hvt, ...), or full model name (default: PDK's default nfet)",
     )
     parser.add_argument(
         "--corner",
@@ -138,11 +142,15 @@ def main():
     pdk_config = get_pdk_config(args.pdk)
 
     # Determine device
-    if args.device is None:
-        # Use default device from PDK config
-        device, device_type = resolve_device("nfet3", args.pdk)
-    else:
-        device, device_type = resolve_device(args.device, args.pdk)
+    try:
+        if args.device is None:
+            # Use default device from PDK config
+            device, device_type = resolve_device("nfet3", args.pdk)
+        else:
+            device, device_type = resolve_device(args.device, args.pdk)
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
     is_nfet = device_type == "nfet"
 
     # Get default voltage ranges from PDK config
@@ -270,10 +278,14 @@ def main():
 
     # Run simulation
     print(f"\nSimulating {device}...")
-    data = gen.run_full_sweep(
-        device_type=device_type,
-        device_model=device,
-    )
+    try:
+        data = gen.run_full_sweep(
+            device_type=device_type,
+            device_model=device,
+        )
+    except RuntimeError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
     # Save with custom filename using pickle
     full_path = os.path.join(output_dir, output_filename)

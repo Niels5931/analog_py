@@ -13,11 +13,12 @@ to this script. Read them with lookup_query.py (load_lookup/query API + CLI)
 or explore_lookup.ipynb.
 
 Usage:
-    python generate_lookup.py [--device nfet3|pfet3|all] [--corner tt] [--pdk sky130|gf180]
+    python generate_lookup.py [--device nfet3|pfet3|nfet3_lvt|pfet3_lvt|all] [--corner tt] [--pdk sky130|gf180]
 """
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -26,29 +27,85 @@ import time
 import numpy as np
 
 
-# Shorthand device names -> canonical key into PDK_CONFIG[pdk]["devices"]
-DEVICE_ALIASES = {
-    "nfet": "nfet3",
-    "nfet3": "nfet3",
-    "pfet": "pfet3",
-    "pfet3": "pfet3",
+# Supported MOS device variants per PDK: the suffix after nfet_/pfet_ in the
+# native model name. The first entry of each list is the PDK's default device
+# for that type (what bare nfet/nfet3/pfet/pfet3 resolve to). Note the default
+# sweep voltages are tuned for the 01v8/03v3 core devices; high-voltage
+# variants (g5v0d..., 20v0) should be swept with custom --vgs/--vds ranges.
+DEVICE_VARIANTS = {
+    "sky130": {
+        "nfet": ["01v8", "01v8_lvt", "03v3_nvt", "05v0_nvt",
+                 "g5v0d10v5", "g5v0d16v0", "20v0"],
+        "pfet": ["01v8", "01v8_lvt", "01v8_hvt", "01v8_mvt",
+                 "g5v0d10v5", "g5v0d16v0", "20v0"],
+    },
+    "gf180": {
+        "nfet": ["03v3", "03v3_nvt"],
+        "pfet": ["03v3", "03v3_nvt"],
+    },
 }
+
+# Prefix prepended to bare device names to get the native model name
+MODEL_PREFIX = {
+    "sky130": "sky130_fd_pr__",
+    "gf180": "",
+}
+
+# Shorthand flavor suffixes: 'nfet_lvt' -> the PDK's low-Vt flavour of its
+# default nfet voltage class (sky130: nfet_01v8_lvt).
+_FLAVOR_SUFFIXES = ("lvt", "hvt", "nvt", "mvt", "zvt")
+
+
+def _canonical_device_name(name):
+    """Normalize a device name to its bare PDK form: strip the PDK model
+    prefix (sky130_fd_pr__...) and the xschem 3-terminal symbol marker
+    (nfet3_01v8_lvt -> nfet_01v8_lvt, nfet3 -> nfet)."""
+    n = name.strip().lower()
+    for prefix in sorted((p for p in MODEL_PREFIX.values() if p), key=len, reverse=True):
+        if n.startswith(prefix):
+            n = n[len(prefix):]
+            break
+    return re.sub(r"^(nfet|pfet)3(?=_|$)", r"\1", n)
 
 
 def resolve_device(name, pdk_name):
-    """Map shorthand device names (nfet, nfet3, pfet, ...) to the native PDK
-    device model. Unknown names are passed through unchanged.
+    """Map a device name (shorthand, xschem symbol name, or PDK model name)
+    to the native PDK device model.
+
+    Accepted forms (sky130 examples, pfet equivalents also work):
+        nfet, nfet3                   -> sky130_fd_pr__nfet_01v8
+        nfet_lvt, nfet3_lvt           -> sky130_fd_pr__nfet_01v8_lvt
+        nfet_01v8, nfet3_01v8_lvt     -> sky130_fd_pr__nfet_01v8(lvt)
+        sky130_fd_pr__nfet_01v8_lvt   -> as-is
 
     Returns (device_model, device_type) with device_type in {"nfet", "pfet"}.
+    Raises ValueError listing the supported devices for unknown names.
     """
-    key = DEVICE_ALIASES.get(name.lower())
-    if key is not None:
-        devices = get_pdk_config(pdk_name)["devices"]
-        return devices[key], key.rstrip("3")
-    device_type = "nfet" if "nfet" in name.lower() else "pfet" if "pfet" in name.lower() else None
-    if device_type is None:
-        raise ValueError(f"Cannot infer device type from model name: {name}")
-    return name, device_type
+    get_pdk_config(pdk_name)  # validate the PDK first
+    n = _canonical_device_name(name)
+    m = re.fullmatch(r"(nfet|pfet)(?:_(.+))?", n)
+    if m is None:
+        raise ValueError(
+            f"Unknown device '{name}': expected an nfet/pfet device name "
+            f"(e.g. nfet3, pfet_lvt, sky130_fd_pr__nfet_01v8_lvt)"
+        )
+    dtype, spec = m.groups()
+    variants = DEVICE_VARIANTS[pdk_name][dtype]
+    if spec is None:
+        spec = variants[0]
+    elif spec not in variants and spec in _FLAVOR_SUFFIXES:
+        # Flavor shorthand: pick the default voltage class in that flavor,
+        # falling back to any variant of that flavor.
+        matches = [v for v in variants if v.endswith("_" + spec)]
+        if matches:
+            base = variants[0].split("_")[0]
+            spec = next((v for v in matches if v.startswith(base + "_")), matches[0])
+    if spec not in variants:
+        raise ValueError(
+            f"Unknown {pdk_name} {dtype} variant '{name}' (resolved '{dtype}_{spec}'). "
+            f"Supported {dtype} variants: {', '.join(variants)}"
+        )
+    return f"{MODEL_PREFIX[pdk_name]}{dtype}_{spec}", dtype
 
 
 # PDK Configuration
@@ -58,6 +115,7 @@ PDK_CONFIG = {
         "lib_file": "libs.tech/ngspice/sky130.lib.spice",
         "corner_map": {"tt": "tt", "ff": "ff", "ss": "ss", "sf": "sf", "fs": "fs"},
         "devices": {
+            # Default devices (first entry of DEVICE_VARIANTS per type)
             "nfet3": "sky130_fd_pr__nfet_01v8",
             "pfet3": "sky130_fd_pr__pfet_01v8",
         },
@@ -75,6 +133,7 @@ PDK_CONFIG = {
         "design_file": "libs.tech/ngspice/design.ngspice",
         "corner_map": {"tt": "typical", "ff": "fast", "ss": "slow"},
         "devices": {
+            # Default devices (first entry of DEVICE_VARIANTS per type)
             "nfet3": "nfet_03v3",
             "pfet3": "pfet_03v3",
         },
@@ -447,6 +506,7 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
 
         total = n_l * n_vsb
         start_time = time.time()
+        n_failed = 0
 
         for idx_l, length_um in enumerate(self.l_values):
             for idx_vsb, vsb in enumerate(self.vsb_values):
@@ -467,6 +527,7 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
                 )
                 if vgs is None:
                     print("FAILED")
+                    n_failed += 1
                     continue
                 id_data[idx_l, :, idx_vsb] = ss["id"]
                 if ss.get("gm") is not None:
@@ -477,6 +538,22 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
                     cgd_data[idx_l, :, idx_vsb] = np.abs(ss["cgd"])
                     cgb_data[idx_l, :, idx_vsb] = np.abs(ss["cgb"])
                 print(f"{len(vgs)} points")
+
+        if n_failed == total:
+            raise RuntimeError(
+                f"All {total} VGS sweeps failed for '{device_model}' - it is likely "
+                f"not a valid device model in {self.pdk_name} corner '{self.corner}' "
+                f"(check the name with resolve_device, e.g. 'nfet3_lvt' or "
+                f"'sky130_fd_pr__nfet_01v8_lvt')"
+            )
+        if n_failed:
+            print(f"  WARNING: {n_failed}/{total} sweeps failed - "
+                  f"the table has zero rows at those points")
+        if not np.any(id_data):
+            raise RuntimeError(
+                f"Simulation produced no drain current for '{device_model}' - "
+                f"refusing to save a useless table"
+            )
 
         if np.all(np.isnan(gm_model)):
             print("  NOTE: device parameters unavailable for this device - "
@@ -518,12 +595,14 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
     # Save
     # ------------------------------------------------------------------
 
-    def save_pkl(self, *, data, device_type):
+    def save_pkl(self, *, data, device_model):
         """Save lookup data as a pickle dict (keys: L, VGS, VDS, VSB, ID, GM,
         GM_ID, W, TEMP; arrays indexed [L, VGS, VSB]). Read it back with
-        lookup_query.load_lookup."""
+        lookup_query.load_lookup. The filename carries the device model's
+        short name (sky130_nfet_01v8_lvt_lookup.pkl)."""
         import pickle
-        fname = os.path.join(self.output_dir, f"{self.pdk_name}_{device_type}_lookup.pkl")
+        label = re.sub(rf"^{re.escape(self.pdk_name)}_fd_(?:pr__)?", "", device_model.lower())
+        fname = os.path.join(self.output_dir, f"{self.pdk_name}_{label}_lookup.pkl")
         with open(fname, "wb") as f:
             pickle.dump(data, f)
         print(f"  Saved {fname}")
@@ -532,11 +611,15 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
     # Main entry point
     # ------------------------------------------------------------------
 
-    def run(self, *, devices, corner):
-        """Run the full generation process."""
+    def run(self, *, specs, corner):
+        """Run the full generation process.
+
+        specs: list of (device_type, device_model) pairs, e.g.
+        [("nfet", "sky130_fd_pr__nfet_01v8"), ("pfet", "sky130_fd_pr__pfet_01v8")].
+        """
         print("=" * 60)
         print(f"{self.pdk_name.upper()} gm/ID Lookup Table Generator")
-        print(f"Devices: {', '.join(devices)}")
+        print(f"Devices: {', '.join(m for _, m in specs)}")
         print(f"Corner:  {corner}")
         print(f"L range: {self.l_values[0]:.2f} - {self.l_values[-1]:.2f} um ({len(self.l_values)} points)")
         print(f"W:       {self.w_fixed} um")
@@ -545,17 +628,17 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
 
         overall_start = time.time()
 
-        for dev in devices:
+        for device_type, device_model in specs:
             dev_start = time.time()
-            print(f"\nSimulating {dev} ({self.device_map[dev]})...")
+            print(f"\nSimulating {device_model}...")
             data = self.run_full_sweep(
-                device_type=dev,
-                device_model=self.device_map[dev],
+                device_type=device_type,
+                device_model=device_model,
             )
-            self.save_pkl(data=data, device_type=dev)
+            self.save_pkl(data=data, device_model=device_model)
 
             dev_elapsed = time.time() - dev_start
-            print(f"  {dev} complete in {self.eta_str(dev_elapsed)}")
+            print(f"  {device_model} complete in {self.eta_str(dev_elapsed)}")
 
         overall_elapsed = time.time() - overall_start
         print(f"\nAll done in {self.eta_str(overall_elapsed)}")
@@ -563,8 +646,10 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
 
 def main():
     parser = argparse.ArgumentParser(description="Generate gm/ID lookup tables")
-    parser.add_argument("--device", choices=["nfet3", "pfet3", "nfet", "pfet", "all"], default="nfet3",
-                        help="Device shorthand (nfet/nfet3/pfet/pfet3, resolved to the native PDK model)")
+    parser.add_argument("--device", default="nfet3",
+                        help="Device name: shorthand (nfet/nfet3/pfet/pfet3), flavor/variant shorthand "
+                             "(nfet_lvt, pfet3_hvt, nfet3_01v8_lvt, ...), or full PDK model name; "
+                             "'all' generates the PDK's default nfet + pfet")
     parser.add_argument("--corner", default="tt")
     parser.add_argument("--pdk", choices=["sky130", "gf180"], default="sky130",
                         help="PDK to use (default: sky130)")
@@ -576,13 +661,24 @@ def main():
 
     # Get PDK configuration
     pdk_config = get_pdk_config(args.pdk)
-    
+
     pdk_path = os.path.join(os.environ["PDK_ROOT"], pdk_config["dir_name"])
     ngspice_lib = os.path.join(pdk_path, pdk_config["lib_file"])
     ngspice_bin = "ngspice"
     output_dir = os.path.dirname(os.path.abspath(__file__))
 
-    device_map = pdk_config["devices"]
+    # Devices to generate: ('all' -> the PDK's default nfet + pfet)
+    try:
+        if args.device == "all":
+            specs = [("nfet", pdk_config["devices"]["nfet3"]),
+                     ("pfet", pdk_config["devices"]["pfet3"])]
+        else:
+            device_model, device_type = resolve_device(args.device, args.pdk)
+            specs = [(device_type, device_model)]
+    except ValueError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
+    device_map = dict(specs)
 
     l_values = np.arange(0.5, 5.0 + 0.001, 0.25)
     w_fixed = 10.0
@@ -602,8 +698,6 @@ def main():
     vsb_values = np.array([0.0, 0.3, 0.6, 0.9, 1.2])
     temp_c = 27
     corner = args.corner
-
-    devices = ["nfet3", "pfet3"] if args.device == "all" else [DEVICE_ALIASES.get(args.device.lower(), args.device)]
 
     gen = LookupGenerator(
         pdk_name=args.pdk,
@@ -627,7 +721,11 @@ def main():
         output_dir=output_dir,
     )
 
-    gen.run(devices=devices, corner=corner)
+    try:
+        gen.run(specs=specs, corner=corner)
+    except RuntimeError as e:
+        print(f"Error: {e}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
