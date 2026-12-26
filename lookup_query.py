@@ -23,6 +23,7 @@ import argparse
 import json
 import os
 import pickle
+import re
 import sys
 from dataclasses import dataclass, field
 
@@ -87,6 +88,8 @@ class LookupData:
     CGB: np.ndarray      # F, [L, VGS, VSB], or None in v1 tables
     W: float             # m
     TEMP: float          # K
+    corner: str | None = None   # process corner, when stored (v2 tables)
+    temp_c: float | None = None  # simulation temperature in C, when stored
     warnings: list = field(default_factory=list)
 
     # ------------------------------------------------------------------
@@ -153,10 +156,16 @@ _SS_KEYS = ("GDS", "CGS", "CGD", "CGB")
 
 
 def _split_filename(path):
-    """'{pdk}_{device}_lookup.pkl' -> (pdk, device)."""
+    """'{pdk}_{device}_lookup.pkl' -> (pdk, device).
+
+    Strips a trailing condition suffix ({corner}_{temp}, e.g. _tt_m40) that
+    multi-condition table sets carry, so tables of the same device generated
+    at different corners/temperatures report the same device name.
+    """
     base = os.path.splitext(os.path.basename(path))[0]
     if base.endswith("_lookup"):
         base = base[: -len("_lookup")]
+    base = re.sub(r"_(tt|ff|ss|sf|fs)_[m-]?\d+(c)?$", "", base)
     pdk, _, device = base.partition("_")
     return pdk or "?", device or "?"
 
@@ -188,6 +197,12 @@ def load_lookup(path):
 
     pdk, device = _split_filename(path)
     version = int(np.asarray(raw.get("VERSION", 1)).reshape(-1)[0])
+    temp_c = None
+    if "TEMP_C" in raw:
+        temp_c = float(np.asarray(raw["TEMP_C"]).reshape(-1)[0])
+    elif "TEMP" in raw:
+        temp_c = float(np.asarray(raw["TEMP"]).reshape(-1)[0]) - 273.15
+    corner = str(raw["CORNER"]) if "CORNER" in raw else None
     data = LookupData(
         path=path,
         pdk=pdk,
@@ -206,6 +221,8 @@ def load_lookup(path):
         CGB=ss["CGB"],
         W=float(np.asarray(raw["W"]).reshape(-1)[0]),
         TEMP=float(np.asarray(raw["TEMP"]).reshape(-1)[0]),
+        corner=corner,
+        temp_c=temp_c,
     )
     if data.ID.shape != (len(data.L), len(data.VGS), len(data.VSB)):
         raise ValueError(

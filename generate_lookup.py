@@ -255,8 +255,9 @@ class LookupGenerator:
         # run_vgs_sweep falls back to a plain print and numeric derivatives.
         mos = f"@m.xm1.m{device}"
         return f"""\
-* {self.pdk_name} nfet VGS sweep  L={length_um}um  VSB={vsb}V  VDS={vds}V
+* {self.pdk_name} nfet VGS sweep  L={length_um}um  VSB={vsb}V  VDS={vds}V  T={self.temp_c}C
 {include_design}{lib_stmt}
+.options temp={self.temp_c}
 
 Vds drain source {vds}
 Vgs gate source {vgs_start}
@@ -291,8 +292,9 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
         # magnitude 0..+|VGS|; the parsed axis is negated back to the stored
         # gate-source convention (0..-|VGS|) in _run_sweep_from_netlist.
         return f"""\
-* {self.pdk_name} pfet VGS sweep  L={length_um}um  VSB={vsb}V  VSD={vsd}V
+* {self.pdk_name} pfet VGS sweep  L={length_um}um  VSB={vsb}V  VSD={vsd}V  T={self.temp_c}C
 {include_design}{lib_stmt}
+.options temp={self.temp_c}
 
 Vsd source drain {vsd}
 Vsg source gate {abs(vgs_start)}
@@ -580,6 +582,11 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
             "GM_ID": gm_id_data,
             "W": np.array(self.w_fixed * 1e-6),
             "TEMP": np.array(self.temp_c + 273.15),
+            # Simulation conditions (corner is filename-only otherwise, and
+            # TEMP above is Kelvin; these make multi-condition table sets
+            # self-describing for the navigator)
+            "CORNER": self.corner,
+            "TEMP_C": np.array(self.temp_c),
         }
         if ss_ok:
             data["GDS"] = gds_data
