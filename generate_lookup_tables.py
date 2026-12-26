@@ -132,6 +132,13 @@ def parse_arguments():
         default="ngspice",
         help="Path to ngspice binary (default: ngspice)",
     )
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=None,
+        help="Parallel ngspice sweeps within the table (default: all CPU cores; 1 = sequential)",
+    )
 
     return parser.parse_args()
 
@@ -271,6 +278,7 @@ def main():
                     temp_c=temp_c,
                     corner=corner,
                     output_dir=output_dir,
+                    max_workers=args.jobs,
                 )
             else:
                 gen = LookupGenerator(
@@ -293,6 +301,7 @@ def main():
                     temp_c=temp_c,
                     corner=corner,
                     output_dir=output_dir,
+                    max_workers=args.jobs,
                 )
 
             # Run simulation

@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import numpy as np
 
@@ -193,6 +194,7 @@ class LookupGenerator:
         corner,
         output_dir,
         name_conditions=False,
+        max_workers=None,
     ):
         self.pdk_name = pdk_name
         self.pdk_config = get_pdk_config(pdk_name)
@@ -217,6 +219,9 @@ class LookupGenerator:
         # When the run covers several corners/temperatures, table filenames
         # carry a _{corner}_{temp} suffix so the tables can coexist
         self.name_conditions = name_conditions
+        # Parallel ngspice sweeps inside one table's L x VSB grid (the ngspice
+        # processes do the real work; threads only wait on them)
+        self.max_workers = max_workers if max_workers else (os.cpu_count() or 1)
         self.ss_params_failed = False  # set when a device falls back to numeric gm
 
     # ------------------------------------------------------------------
@@ -522,37 +527,48 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
         total = n_l * n_vsb
         start_time = time.time()
         n_failed = 0
+        n_done = 0
 
-        for idx_l, length_um in enumerate(self.l_values):
-            for idx_vsb, vsb in enumerate(self.vsb_values):
-                done = idx_l * n_vsb + idx_vsb
-                elapsed = time.time() - start_time
-                eta = (elapsed / (done + 1)) * (total - done - 1) if done > 0 else 0
-                print(
-                    f"  [{device_type}] L={length_um:.2f}um VSB={vsb:.1f}V ({done+1}/{total}) ETA: {self.eta_str(eta)}",
-                    end=" ... ",
-                )
-                sys.stdout.flush()
-
+        def sweep_one(i_l, i_vsb):
+            """Worker: one (L, VSB) sweep. Returns (i_l, i_vsb, vgs, ss, err)."""
+            try:
                 vgs, ss = self.run_vgs_sweep(
                     device_type=device_type,
-                    length_um=length_um,
-                    vsb=vsb,
+                    length_um=float(self.l_values[i_l]),
+                    vsb=float(self.vsb_values[i_vsb]),
                     vds_nominal=vds_nominal,
                 )
+                return i_l, i_vsb, vgs, ss, None
+            except Exception as e:  # e.g. ngspice timeout / OS error: failed sweep
+                return i_l, i_vsb, None, None, str(e)
+
+        jobs = [(i_l, i_vsb) for i_l in range(n_l) for i_vsb in range(n_vsb)]
+        print(f"  {total} sweeps on {self.max_workers} parallel workers")
+        with ThreadPoolExecutor(max_workers=min(self.max_workers, total)) as pool:
+            futures = [pool.submit(sweep_one, i_l, i_vsb) for i_l, i_vsb in jobs]
+            for fut in as_completed(futures):
+                i_l, i_vsb, vgs, ss, err = fut.result()
+                length_um = float(self.l_values[i_l])
+                vsb = float(self.vsb_values[i_vsb])
+                n_done += 1
+                avg = (time.time() - start_time) / n_done
+                eta = avg * (total - n_done) / self.max_workers
                 if vgs is None:
-                    print("FAILED")
                     n_failed += 1
+                    detail = f" ({err})" if err else ""
+                    print(f"  [{device_type}] L={length_um:.2f}um VSB={vsb:.1f}V FAILED "
+                          f"({n_done}/{total}) ETA: {self.eta_str(eta)}{detail}")
                     continue
-                id_data[idx_l, :, idx_vsb] = ss["id"]
+                id_data[i_l, :, i_vsb] = ss["id"]
                 if ss.get("gm") is not None:
                     # Model gm/gds/caps (exact, not numerically differentiated)
-                    gm_model[idx_l, :, idx_vsb] = ss["gm"]
-                    gds_data[idx_l, :, idx_vsb] = np.abs(ss["gds"])
-                    cgs_data[idx_l, :, idx_vsb] = np.abs(ss["cgs"])
-                    cgd_data[idx_l, :, idx_vsb] = np.abs(ss["cgd"])
-                    cgb_data[idx_l, :, idx_vsb] = np.abs(ss["cgb"])
-                print(f"{len(vgs)} points")
+                    gm_model[i_l, :, i_vsb] = ss["gm"]
+                    gds_data[i_l, :, i_vsb] = np.abs(ss["gds"])
+                    cgs_data[i_l, :, i_vsb] = np.abs(ss["cgs"])
+                    cgd_data[i_l, :, i_vsb] = np.abs(ss["cgd"])
+                    cgb_data[i_l, :, i_vsb] = np.abs(ss["cgb"])
+                print(f"  [{device_type}] L={length_um:.2f}um VSB={vsb:.1f}V {len(vgs)} points "
+                      f"({n_done}/{total}) ETA: {self.eta_str(eta)}")
 
         if n_failed == total:
             raise RuntimeError(
@@ -678,6 +694,8 @@ def main():
     parser.add_argument("--temp", default="27",
                         help="Simulation temperature in C (default 27) or 'all' for the standard "
                              "set -40/25/60/80")
+    parser.add_argument("--jobs", "-j", type=int, default=None,
+                        help="Parallel ngspice sweeps per table (default: all CPU cores; 1 = sequential)")
     parser.add_argument("--pdk", choices=["sky130", "gf180"], default="sky130",
                         help="PDK to use (default: sky130)")
     args = parser.parse_args()
@@ -759,6 +777,7 @@ def main():
                 corner=corner,
                 output_dir=output_dir,
                 name_conditions=with_cond,
+                max_workers=args.jobs,
             )
 
             try:
