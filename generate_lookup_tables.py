@@ -6,6 +6,7 @@ Usage:
     python generate_lookup_tables.py --device nfet3_lvt
     python generate_lookup_tables.py --device pfet3_lvt --length-min 0.35 --length-max 10 --length-incr 0.25
     python generate_lookup_tables.py --device nfet_03v3 --pdk gf180
+    python generate_lookup_tables.py --device nfet3_lvt --corner all --temp all
 
 Device names: shorthand (nfet/nfet3/pfet/pfet3), flavor shorthand (nfet_lvt,
 pfet3_hvt, ...), xschem symbol names (nfet3_01v8_lvt), or the full PDK model
@@ -20,7 +21,7 @@ import sys
 
 import numpy as np
 
-from generate_lookup import LookupGenerator, get_pdk_config, resolve_device
+from generate_lookup import DEFAULT_TEMPS, LookupGenerator, get_pdk_config, resolve_device, temp_label
 
 
 def parse_arguments():
@@ -45,7 +46,7 @@ def parse_arguments():
         "--corner",
         type=str,
         default="tt",
-        help="Process corner (default: tt)",
+        help="Process corner (default: tt), or 'all' for every corner the PDK defines",
     )
     parser.add_argument(
         "--length-min",
@@ -115,9 +116,9 @@ def parse_arguments():
     )
     parser.add_argument(
         "--temp",
-        type=float,
-        default=27.0,
-        help="Temperature in C (default: 27.0)",
+        type=str,
+        default="27.0",
+        help="Temperature in C (default: 27.0), or 'all' for the standard set -40/25/60/80",
     )
     parser.add_argument(
         "--output",
@@ -207,98 +208,116 @@ def main():
     # Device map (single device)
     device_map = {device_type: device}
 
-    # Determine output filename
-    if args.output:
-        output_filename = args.output
-    else:
-        # Extract short name from device model (strip the PDK's model-name
-        # prefix so we don't get sky130_sky130_fd_pr__pfet_01v8)
-        short_name = re.sub(rf"^{args.pdk}_fd_(?:pr__)?", "", device)
-        output_filename = f"{args.pdk}_{short_name}_lookup.pkl"
+    # Short device name for output filenames (strip the PDK's model-name
+    # prefix so we don't get sky130_sky130_fd_pr__pfet_01v8)
+    short_name = re.sub(rf"^{args.pdk}_fd_(?:pr__)?", "", device)
 
-    print("=" * 60)
-    print(f"{args.pdk.upper()} gm/ID Lookup Table Generator")
-    print(f"Device:  {device}")
-    print(f"Type:    {device_type}")
-    print(f"Corner:  {args.corner}")
-    print(f"L range: {length_min:.2f} - {args.length_max:.2f} um ({len(l_values)} points)")
-    print(f"VSB:     {args.vsb_min:.1f} - {vsb_max:.1f} V ({len(vsb_values)} points)")
-    print(f"VDS:     {vds_nominal:.1f} V")
-    print(f"VGS:     {vgs_start:.1f} to {vgs_stop:.1f} V (step {abs(vgs_step):.2f} V)")
-    print(f"Width:   {args.width:.1f} um")
-    print(f"Temp:    {args.temp:.1f} C")
-    print(f"Output:  {output_filename}")
-    print("=" * 60)
-
-    # Create generator
-    if is_nfet:
-        gen = LookupGenerator(
-            pdk_name=args.pdk,
-            pdk_path=pdk_path,
-            ngspice_lib=ngspice_lib,
-            ngspice_bin=args.ngspice,
-            device_map=device_map,
-            l_values=l_values,
-            w_fixed=args.width,
-            vds_nominal_nfet=vds_nominal,
-            vds_nominal_pfet=-v_ranges["pfet"]["vds_nominal"],
-            vgs_start_nfet=vgs_start,
-            vgs_stop_nfet=vgs_stop,
-            vgs_step_nfet=vgs_step,
-            vgs_start_pfet=v_ranges["pfet"]["vgs_start"],
-            vgs_stop_pfet=v_ranges["pfet"]["vgs_stop"],
-            vgs_step_pfet=v_ranges["pfet"]["vgs_step"],
-            vsb_values=vsb_values,
-            temp_c=args.temp,
-            corner=args.corner,
-            output_dir=output_dir,
-        )
-    else:
-        gen = LookupGenerator(
-            pdk_name=args.pdk,
-            pdk_path=pdk_path,
-            ngspice_lib=ngspice_lib,
-            ngspice_bin=args.ngspice,
-            device_map=device_map,
-            l_values=l_values,
-            w_fixed=args.width,
-            vds_nominal_nfet=v_ranges["nfet"]["vds_nominal"],
-            vds_nominal_pfet=vds_nominal,
-            vgs_start_nfet=v_ranges["nfet"]["vgs_start"],
-            vgs_stop_nfet=v_ranges["nfet"]["vgs_stop"],
-            vgs_step_nfet=v_ranges["nfet"]["vgs_step"],
-            vgs_start_pfet=vgs_start,
-            vgs_stop_pfet=vgs_stop,
-            vgs_step_pfet=vgs_step,
-            vsb_values=vsb_values,
-            temp_c=args.temp,
-            corner=args.corner,
-            output_dir=output_dir,
-        )
-
-    # Run simulation
-    print(f"\nSimulating {device}...")
-    try:
-        data = gen.run_full_sweep(
-            device_type=device_type,
-            device_model=device,
-        )
-    except RuntimeError as e:
-        print(f"Error: {e}")
+    # Corners/temperatures to cover ('all' -> every corner / the standard temp set)
+    corners = list(pdk_config["corner_map"]) if args.corner == "all" else [args.corner]
+    temps = list(DEFAULT_TEMPS) if args.temp == "all" else [float(args.temp)]
+    multi = len(corners) * len(temps) > 1
+    if args.output and multi:
+        print("Error: --output cannot be combined with --corner/--temp 'all' - "
+              "filenames are auto-generated per condition "
+              "({pdk}_{device}_{corner}_{temp}_lookup.pkl)")
         sys.exit(1)
+    if multi:
+        print(f"Generating {len(corners)} corner(s) x {len(temps)} temperature(s) = "
+              f"{len(corners) * len(temps)} table(s)")
 
-    # Save with custom filename using pickle
-    full_path = os.path.join(output_dir, output_filename)
-    with open(full_path, "wb") as f:
-        pickle.dump(data, f)
-    print(f"  Saved {full_path}")
+    for corner in corners:
+        for temp_c in temps:
+            if args.output:
+                output_filename = args.output
+            elif multi or corner != "tt" or temp_c != 27.0:
+                output_filename = (f"{args.pdk}_{short_name}_{corner}_"
+                                   f"{temp_label(temp_c)}_lookup.pkl")
+            else:
+                output_filename = f"{args.pdk}_{short_name}_lookup.pkl"
 
-    # Print summary
-    print(f"\nSimulation complete!")
-    print(f"  Output: {full_path}")
-    print(f"  L values: {len(l_values)} ({l_values[0]:.2f} to {l_values[-1]:.2f} um)")
-    print(f"  VSB values: {len(vsb_values)} ({vsb_values[0]:.1f} to {vsb_values[-1]:.1f} V)")
-    print(f"  VGS points: {len(data['VGS'])}")
+            print("=" * 60)
+            print(f"{args.pdk.upper()} gm/ID Lookup Table Generator")
+            print(f"Device:  {device}")
+            print(f"Type:    {device_type}")
+            print(f"Corner:  {corner}")
+            print(f"L range: {length_min:.2f} - {args.length_max:.2f} um ({len(l_values)} points)")
+            print(f"VSB:     {args.vsb_min:.1f} - {vsb_max:.1f} V ({len(vsb_values)} points)")
+            print(f"VDS:     {vds_nominal:.1f} V")
+            print(f"VGS:     {vgs_start:.1f} to {vgs_stop:.1f} V (step {abs(vgs_step):.2f} V)")
+            print(f"Width:   {args.width:.1f} um")
+            print(f"Temp:    {temp_c:.1f} C")
+            print(f"Output:  {output_filename}")
+            print("=" * 60)
+
+            # Create generator
+            if is_nfet:
+                gen = LookupGenerator(
+                    pdk_name=args.pdk,
+                    pdk_path=pdk_path,
+                    ngspice_lib=ngspice_lib,
+                    ngspice_bin=args.ngspice,
+                    device_map=device_map,
+                    l_values=l_values,
+                    w_fixed=args.width,
+                    vds_nominal_nfet=vds_nominal,
+                    vds_nominal_pfet=-v_ranges["pfet"]["vds_nominal"],
+                    vgs_start_nfet=vgs_start,
+                    vgs_stop_nfet=vgs_stop,
+                    vgs_step_nfet=vgs_step,
+                    vgs_start_pfet=v_ranges["pfet"]["vgs_start"],
+                    vgs_stop_pfet=v_ranges["pfet"]["vgs_stop"],
+                    vgs_step_pfet=v_ranges["pfet"]["vgs_step"],
+                    vsb_values=vsb_values,
+                    temp_c=temp_c,
+                    corner=corner,
+                    output_dir=output_dir,
+                )
+            else:
+                gen = LookupGenerator(
+                    pdk_name=args.pdk,
+                    pdk_path=pdk_path,
+                    ngspice_lib=ngspice_lib,
+                    ngspice_bin=args.ngspice,
+                    device_map=device_map,
+                    l_values=l_values,
+                    w_fixed=args.width,
+                    vds_nominal_nfet=v_ranges["nfet"]["vds_nominal"],
+                    vds_nominal_pfet=vds_nominal,
+                    vgs_start_nfet=v_ranges["nfet"]["vgs_start"],
+                    vgs_stop_nfet=v_ranges["nfet"]["vgs_stop"],
+                    vgs_step_nfet=v_ranges["nfet"]["vgs_step"],
+                    vgs_start_pfet=vgs_start,
+                    vgs_stop_pfet=vgs_stop,
+                    vgs_step_pfet=vgs_step,
+                    vsb_values=vsb_values,
+                    temp_c=temp_c,
+                    corner=corner,
+                    output_dir=output_dir,
+                )
+
+            # Run simulation
+            print(f"\nSimulating {device}...")
+            try:
+                data = gen.run_full_sweep(
+                    device_type=device_type,
+                    device_model=device,
+                )
+            except RuntimeError as e:
+                print(f"Error: {e}")
+                sys.exit(1)
+
+            # Save with custom filename using pickle
+            full_path = os.path.join(output_dir, output_filename)
+            with open(full_path, "wb") as f:
+                pickle.dump(data, f)
+            print(f"  Saved {full_path}")
+
+            # Print summary
+            print(f"\nSimulation complete!")
+            print(f"  Output: {full_path}")
+            print(f"  L values: {len(l_values)} ({l_values[0]:.2f} to {l_values[-1]:.2f} um)")
+            print(f"  VSB values: {len(vsb_values)} ({vsb_values[0]:.1f} to {vsb_values[-1]:.1f} V)")
+            print(f"  VGS points: {len(data['VGS'])}")
 
 
 if __name__ == "__main__":

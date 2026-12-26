@@ -13,7 +13,7 @@ to this script. Read them with lookup_query.py (load_lookup/query API + CLI)
 or explore_lookup.ipynb.
 
 Usage:
-    python generate_lookup.py [--device nfet3|pfet3|nfet3_lvt|pfet3_lvt|all] [--corner tt] [--pdk sky130|gf180]
+    python generate_lookup.py [--device nfet3|pfet3|nfet3_lvt|pfet3_lvt|all] [--corner tt|all] [--temp 27|all] [--pdk sky130|gf180]
 """
 
 import argparse
@@ -50,6 +50,15 @@ MODEL_PREFIX = {
     "sky130": "sky130_fd_pr__",
     "gf180": "",
 }
+
+# Standard temperature set used by --temp all (in C)
+DEFAULT_TEMPS = (-40.0, 25.0, 60.0, 80.0)
+
+
+def temp_label(temp_c):
+    """Filename label for a simulation temperature: -40 -> 'm40', 25 -> '25'."""
+    t = int(round(float(temp_c)))
+    return f"m{abs(t)}" if t < 0 else str(t)
 
 # Shorthand flavor suffixes: 'nfet_lvt' -> the PDK's low-Vt flavour of its
 # default nfet voltage class (sky130: nfet_01v8_lvt).
@@ -183,6 +192,7 @@ class LookupGenerator:
         temp_c,
         corner,
         output_dir,
+        name_conditions=False,
     ):
         self.pdk_name = pdk_name
         self.pdk_config = get_pdk_config(pdk_name)
@@ -204,6 +214,9 @@ class LookupGenerator:
         self.temp_c = temp_c
         self.corner = corner
         self.output_dir = output_dir
+        # When the run covers several corners/temperatures, table filenames
+        # carry a _{corner}_{temp} suffix so the tables can coexist
+        self.name_conditions = name_conditions
         self.ss_params_failed = False  # set when a device falls back to numeric gm
 
     # ------------------------------------------------------------------
@@ -609,6 +622,8 @@ XM1 drain gate source 0 {device} L={length_um} W={self.w_fixed}
         short name (sky130_nfet_01v8_lvt_lookup.pkl)."""
         import pickle
         label = re.sub(rf"^{re.escape(self.pdk_name)}_fd_(?:pr__)?", "", device_model.lower())
+        if self.name_conditions:
+            label = f"{label}_{self.corner}_{temp_label(self.temp_c)}"
         fname = os.path.join(self.output_dir, f"{self.pdk_name}_{label}_lookup.pkl")
         with open(fname, "wb") as f:
             pickle.dump(data, f)
@@ -657,7 +672,12 @@ def main():
                         help="Device name: shorthand (nfet/nfet3/pfet/pfet3), flavor/variant shorthand "
                              "(nfet_lvt, pfet3_hvt, nfet3_01v8_lvt, ...), or full PDK model name; "
                              "'all' generates the PDK's default nfet + pfet")
-    parser.add_argument("--corner", default="tt")
+    parser.add_argument("--corner", default="tt",
+                        help="Process corner (e.g. tt/ff/ss/sf/fs for sky130) or 'all' for every "
+                             "corner the PDK defines")
+    parser.add_argument("--temp", default="27",
+                        help="Simulation temperature in C (default 27) or 'all' for the standard "
+                             "set -40/25/60/80")
     parser.add_argument("--pdk", choices=["sky130", "gf180"], default="sky130",
                         help="PDK to use (default: sky130)")
     args = parser.parse_args()
@@ -703,36 +723,49 @@ def main():
     vgs_step_pfet = v_ranges["pfet"]["vgs_step"]
 
     vsb_values = np.array([0.0, 0.3, 0.6, 0.9, 1.2])
-    temp_c = 27
-    corner = args.corner
 
-    gen = LookupGenerator(
-        pdk_name=args.pdk,
-        pdk_path=pdk_path,
-        ngspice_lib=ngspice_lib,
-        ngspice_bin=ngspice_bin,
-        device_map=device_map,
-        l_values=l_values,
-        w_fixed=w_fixed,
-        vds_nominal_nfet=vds_nominal_nfet,
-        vds_nominal_pfet=vds_nominal_pfet,
-        vgs_start_nfet=vgs_start_nfet,
-        vgs_stop_nfet=vgs_stop_nfet,
-        vgs_step_nfet=vgs_step_nfet,
-        vgs_start_pfet=vgs_start_pfet,
-        vgs_stop_pfet=vgs_stop_pfet,
-        vgs_step_pfet=vgs_step_pfet,
-        vsb_values=vsb_values,
-        temp_c=temp_c,
-        corner=corner,
-        output_dir=output_dir,
-    )
+    # Corners/temperatures to cover ('all' -> every corner / the standard temp set)
+    if args.corner == "all":
+        corners = list(pdk_config["corner_map"])
+    else:
+        corners = [args.corner]
+    temps = list(DEFAULT_TEMPS) if args.temp == "all" else [float(args.temp)]
+    if len(corners) * len(temps) > 1:
+        print(f"Generating {len(specs)} device(s) x {len(corners)} corner(s) x "
+              f"{len(temps)} temperature(s) = {len(corners) * len(temps) * len(specs)} table(s)")
 
-    try:
-        gen.run(specs=specs, corner=corner)
-    except RuntimeError as e:
-        print(f"Error: {e}")
-        sys.exit(1)
+    for corner in corners:
+        for temp_c in temps:
+            with_cond = (len(corners) > 1 or len(temps) > 1
+                         or corner != "tt" or temp_c != 27.0)
+            gen = LookupGenerator(
+                pdk_name=args.pdk,
+                pdk_path=pdk_path,
+                ngspice_lib=ngspice_lib,
+                ngspice_bin=ngspice_bin,
+                device_map=device_map,
+                l_values=l_values,
+                w_fixed=w_fixed,
+                vds_nominal_nfet=vds_nominal_nfet,
+                vds_nominal_pfet=vds_nominal_pfet,
+                vgs_start_nfet=vgs_start_nfet,
+                vgs_stop_nfet=vgs_stop_nfet,
+                vgs_step_nfet=vgs_step_nfet,
+                vgs_start_pfet=vgs_start_pfet,
+                vgs_stop_pfet=vgs_stop_pfet,
+                vgs_step_pfet=vgs_step_pfet,
+                vsb_values=vsb_values,
+                temp_c=temp_c,
+                corner=corner,
+                output_dir=output_dir,
+                name_conditions=with_cond,
+            )
+
+            try:
+                gen.run(specs=specs, corner=corner)
+            except RuntimeError as e:
+                print(f"Error: {e}")
+                sys.exit(1)
 
 
 if __name__ == "__main__":
